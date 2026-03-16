@@ -46,10 +46,26 @@ enum EventParser {
 
         case "audio":
             if let event = json["audio_event"] as? [String: Any],
-               let audioBase64 = event["audio_base_64"] as? String,
                let eventId = event["event_id"] as? Int
             {
-                return .audio(AudioEvent(audioBase64: audioBase64, eventId: eventId))
+                let audioBase64 = event["audio_base_64"] as? String
+                var alignment: AudioEvent.Alignment? = nil
+
+                if let rawAlignment = event["alignment"] as? [String: Any],
+                   let chars = rawAlignment["chars"] as? [String],
+                   let charStartTimesMs = rawAlignment["char_start_times_ms"] as? [Int],
+                   let charDurationsMs = rawAlignment["char_durations_ms"] as? [Int]
+                {
+                    alignment = AudioEvent.Alignment(
+                        chars: chars,
+                        charStartTimesMs: charStartTimesMs,
+                        charDurationsMs: charDurationsMs
+                    )
+                }
+
+                if audioBase64 != nil || alignment != nil {
+                    return .audio(AudioEvent(audioBase64: audioBase64, alignment: alignment, eventId: eventId))
+                }
             }
 
         case "interruption":

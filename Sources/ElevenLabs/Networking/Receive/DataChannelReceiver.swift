@@ -112,8 +112,13 @@ extension DataChannelReceiver: RoomDelegate {
                 handleTentativeAgentResponse(tentativeEvent)
 
             case let .audio(audioEvent):
-                // Audio is handled separately via WebRTC audio tracks
-                logger.debug("Received audio event with ID: \(audioEvent.eventId)")
+                // Audio is handled separately via WebRTC audio tracks.
+                // Alignment packets are still useful to downstream consumers.
+                if let alignment = audioEvent.alignment {
+                    logger.debug("Received audio alignment event with ID: \(audioEvent.eventId), chars: \(alignment.chars.count)")
+                } else {
+                    logger.debug("Received audio event with ID: \(audioEvent.eventId)")
+                }
 
             case let .conversationMetadata(metadataEvent):
                 handleConversationMetadata(metadataEvent)

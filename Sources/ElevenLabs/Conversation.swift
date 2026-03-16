@@ -325,6 +325,12 @@ public final class Conversation: ObservableObject, RoomDelegate {
     private var options: ConversationOptions
 
     private var speakingTimer: Task<Void, Never>?
+    private var hasSeenAlignmentAudio = false
+    private var hasSeenRemoteAudioPcm = false
+    private var attachedAgentAudioTrack: RemoteAudioTrack?
+    private var agentAudioRenderer: AgentPlaybackAudioRenderer?
+    private var consecutiveQuietRemoteAudioFrames = 0
+    private var consecutiveActiveRemoteAudioFrames = 0
     private var roomChangesTask: Task<Void, Never>?
     private var protocolEventsTask: Task<Void, Never>?
     private var conversationInitTask: Task<Void, Never>?
@@ -348,6 +354,11 @@ public final class Conversation: ObservableObject, RoomDelegate {
         protocolEventsTask?.cancel()
         conversationInitTask?.cancel()
         speakingTimer?.cancel()
+        hasSeenAlignmentAudio = false
+        hasSeenRemoteAudioPcm = false
+        consecutiveQuietRemoteAudioFrames = 0
+        consecutiveActiveRemoteAudioFrames = 0
+        detachAgentAudioRenderer()
 
         // Reset task references
         roomChangesTask = nil
@@ -404,9 +415,11 @@ public final class Conversation: ObservableObject, RoomDelegate {
             // Monitor existing remote participants
             for participant in room.remoteParticipants.values {
                 participant.add(delegate: self)
+                attachAgentAudioRendererIfNeeded(for: participant)
             }
 
             updateFromRoom(room)
+            attachAgentAudioRendererIfNeeded()
         }
     }
 
@@ -474,9 +487,10 @@ public final class Conversation: ObservableObject, RoomDelegate {
             // Handle agent response corrections
             break
 
-        case .audio:
-            // Don't change agent state - let voice activity detection handle it
-            break
+        case let .audio(audioEvent):
+            if let alignment = audioEvent.alignment {
+                handleAlignmentAudio(alignment)
+            }
 
         case .interruption:
             // Only interruption should force listening state - immediately, no timeout
@@ -555,6 +569,78 @@ public final class Conversation: ObservableObject, RoomDelegate {
                 self.agentState = .listening
             }
         }
+    }
+
+    private func detachAgentAudioRenderer() {
+        if let track = attachedAgentAudioTrack, let renderer = agentAudioRenderer {
+            track.remove(audioRenderer: renderer)
+        }
+        attachedAgentAudioTrack = nil
+        agentAudioRenderer = nil
+    }
+
+    private func attachAgentAudioRendererIfNeeded(for participant: RemoteParticipant? = nil) {
+        let track = (participant?.firstAudioPublication?.track as? RemoteAudioTrack) ?? agentAudioTrack
+        guard let track else { return }
+        guard attachedAgentAudioTrack !== track else { return }
+
+        detachAgentAudioRenderer()
+
+        let renderer = AgentPlaybackAudioRenderer { [weak self] metrics in
+            Task { @MainActor in
+                self?.handleRemoteAudioMetrics(metrics)
+            }
+        }
+        track.add(audioRenderer: renderer)
+        attachedAgentAudioTrack = track
+        agentAudioRenderer = renderer
+        print("[ElevenLabs][PCM] attached remote audio renderer")
+    }
+
+    private func handleRemoteAudioMetrics(_ metrics: AudioFrameMetrics) {
+        hasSeenRemoteAudioPcm = true
+
+        let speakingThreshold: Float = 0.02
+        let activeFrameThreshold = 3
+        let quietFrameThreshold = 50
+
+        if metrics.rms >= speakingThreshold {
+            consecutiveQuietRemoteAudioFrames = 0
+            consecutiveActiveRemoteAudioFrames += 1
+
+            if consecutiveActiveRemoteAudioFrames >= activeFrameThreshold {
+                speakingTimer?.cancel()
+                agentState = .speaking
+            }
+            return
+        }
+
+        consecutiveActiveRemoteAudioFrames = 0
+        consecutiveQuietRemoteAudioFrames += 1
+
+        guard agentState == .speaking else { return }
+        guard consecutiveQuietRemoteAudioFrames >= quietFrameThreshold else { return }
+
+        consecutiveQuietRemoteAudioFrames = 0
+        agentState = .listening
+    }
+
+    private func handleAlignmentAudio(_ alignment: AudioEvent.Alignment) {
+        hasSeenAlignmentAudio = true
+
+        if hasSeenRemoteAudioPcm {
+            return
+        }
+
+        let endMs = zip(alignment.charStartTimesMs, alignment.charDurationsMs)
+            .map(+)
+            .max() ?? 0
+
+        let endSeconds = max(TimeInterval(endMs) / 1000.0, 0.05)
+
+        speakingTimer?.cancel()
+        agentState = .speaking
+        scheduleBackToListening(delay: endSeconds)
     }
 
     private func publish(_ event: OutgoingEvent) async throws {
@@ -760,13 +846,12 @@ public extension Conversation {
     ) {
         if participant is RemoteParticipant {
             Task { @MainActor in
+                if self.hasSeenAlignmentAudio || self.hasSeenRemoteAudioPcm {
+                    return
+                }
                 if isSpeaking {
-                    // Immediately switch to speaking and cancel any pending timeout
                     self.speakingTimer?.cancel()
                     self.agentState = .speaking
-                } else {
-                    // Add timeout before switching to listening to handle natural speech gaps
-                    self.scheduleBackToListening(delay: 1.0) // 1 second delay for natural gaps
                 }
             }
         }
@@ -774,6 +859,28 @@ public extension Conversation {
 
     nonisolated func room(_: Room, participantDidJoin participant: RemoteParticipant) {
         participant.add(delegate: self)
+        Task { @MainActor in
+            self.attachAgentAudioRendererIfNeeded(for: participant)
+        }
+    }
+
+    nonisolated func room(_: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor in
+            if publication.kind == .audio {
+                self.attachAgentAudioRendererIfNeeded(for: participant)
+            }
+        }
+    }
+
+    nonisolated func room(_: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor in
+            if publication.kind == .audio {
+                self.detachAgentAudioRenderer()
+                self.hasSeenRemoteAudioPcm = false
+                self.consecutiveQuietRemoteAudioFrames = 0
+                self.consecutiveActiveRemoteAudioFrames = 0
+            }
+        }
     }
 }
 
@@ -785,16 +892,81 @@ extension Conversation: ParticipantDelegate {
     ) {
         if participant is RemoteParticipant {
             Task { @MainActor in
+                if self.hasSeenAlignmentAudio || self.hasSeenRemoteAudioPcm {
+                    return
+                }
                 if isSpeaking {
-                    // Immediately switch to speaking and cancel any pending timeout
                     self.speakingTimer?.cancel()
                     self.agentState = .speaking
-                } else {
-                    // Add timeout before switching to listening to handle natural speech gaps
-                    self.scheduleBackToListening(delay: 1.0) // 1 second delay for natural gaps
                 }
             }
         }
+    }
+
+    public nonisolated func participant(_ participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor in
+            if publication.kind == .audio {
+                self.attachAgentAudioRendererIfNeeded(for: participant)
+            }
+        }
+    }
+
+    public nonisolated func participant(_ participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor in
+            if publication.kind == .audio {
+                self.detachAgentAudioRenderer()
+                self.hasSeenRemoteAudioPcm = false
+                self.consecutiveQuietRemoteAudioFrames = 0
+                self.consecutiveActiveRemoteAudioFrames = 0
+            }
+        }
+    }
+}
+
+private struct AudioFrameMetrics: Sendable {
+    let frameDuration: TimeInterval
+    let rms: Float
+}
+
+private func audioFrameMetrics(from pcmBuffer: AVAudioPCMBuffer) -> AudioFrameMetrics {
+    let buffer = pcmBuffer.format.commonFormat == .pcmFormatFloat32
+        ? pcmBuffer
+        : (pcmBuffer.convert(toCommonFormat: .pcmFormatFloat32) ?? pcmBuffer)
+
+    let frameDuration = max(TimeInterval(buffer.frameLength) / buffer.format.sampleRate, 0.01)
+
+    guard buffer.format.commonFormat == .pcmFormatFloat32,
+          let channelData = buffer.floatChannelData else {
+        return AudioFrameMetrics(frameDuration: frameDuration, rms: 0)
+    }
+
+    let frameCount = Int(buffer.frameLength)
+    let channelCount = Int(buffer.format.channelCount)
+    guard frameCount > 0, channelCount > 0 else {
+        return AudioFrameMetrics(frameDuration: frameDuration, rms: 0)
+    }
+
+    var sum: Float = 0
+    for channel in 0..<channelCount {
+        let samples = UnsafeBufferPointer(start: channelData[channel], count: frameCount)
+        for sample in samples {
+            sum += sample * sample
+        }
+    }
+
+    let mean = sum / Float(frameCount * channelCount)
+    return AudioFrameMetrics(frameDuration: frameDuration, rms: sqrt(mean))
+}
+
+private final class AgentPlaybackAudioRenderer: AudioRenderer, @unchecked Sendable {
+    private let onRender: @Sendable (AudioFrameMetrics) -> Void
+
+    init(onRender: @escaping @Sendable (AudioFrameMetrics) -> Void) {
+        self.onRender = onRender
+    }
+
+    func render(pcmBuffer: AVAudioPCMBuffer) {
+        onRender(audioFrameMetrics(from: pcmBuffer))
     }
 }
 

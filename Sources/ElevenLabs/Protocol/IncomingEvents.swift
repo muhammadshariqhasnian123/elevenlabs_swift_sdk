@@ -49,7 +49,14 @@ public struct AgentResponseCorrectionEvent: Sendable {
 
 /// Audio data from the agent
 public struct AudioEvent: Sendable {
-    public let audioBase64: String
+    public struct Alignment: Sendable {
+        public let chars: [String]
+        public let charStartTimesMs: [Int]
+        public let charDurationsMs: [Int]
+    }
+
+    public let audioBase64: String?
+    public let alignment: Alignment?
     public let eventId: Int
 }
 
