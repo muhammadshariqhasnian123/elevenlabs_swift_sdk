@@ -15,6 +15,9 @@ public final class Conversation: ObservableObject, RoomDelegate {
     // MARK: - Public State
 
     @Published public private(set) var state: ConversationState = .idle
+    /// The underlying LiveKit room transport state. This remains independent
+    /// from `state`, which stays active while LiveKit performs a reconnect.
+    @Published public private(set) var transportState: ConversationTransportState = .idle
     @Published public private(set) var messages: [Message] = []
     @Published public private(set) var agentState: AgentState = .listening
     @Published public private(set) var isMuted: Bool = true // Start as true, will be updated based on actual state
@@ -106,6 +109,7 @@ public final class Conversation: ObservableObject, RoomDelegate {
         cleanupPreviousConversation()
 
         state = .connecting
+        transportState = .connecting
         self.options = options
 
         // Acquire token / connection details
@@ -182,6 +186,7 @@ public final class Conversation: ObservableObject, RoomDelegate {
 
                 // flip to .active once conversation init is sent
                 self.state = .active(.init(agentId: self.extractAgentId(from: auth)))
+                self.transportState = .connected
                 print("[ElevenLabs] State changed to active")
                 print(
                     "[ElevenLabs-Timing] Total startup time: \(Date().timeIntervalSince(startTime))s"
@@ -197,6 +202,7 @@ public final class Conversation: ObservableObject, RoomDelegate {
                 guard let self else { return }
                 if self.state.isActive {
                     self.state = .ended(reason: .remoteDisconnected)
+                    self.transportState = .disconnected
                     self.cleanupPreviousConversation()
 
                     // Call user's onDisconnect callback if provided
@@ -246,6 +252,7 @@ public final class Conversation: ObservableObject, RoomDelegate {
         guard state.isActive else { return }
         await deps?.connectionManager.disconnect()
         state = .ended(reason: .userEnded)
+        transportState = .disconnected
         cleanupPreviousConversation()
 
         // Call user's onDisconnect callback if provided
@@ -431,6 +438,7 @@ public final class Conversation: ObservableObject, RoomDelegate {
         case .disconnected:
             if state.isActive {
                 state = .ended(reason: .remoteDisconnected)
+                transportState = .disconnected
                 cleanupPreviousConversation()
 
                 // Call user's onDisconnect callback if provided
@@ -841,6 +849,48 @@ public final class Conversation: ObservableObject, RoomDelegate {
 // MARK: - RoomDelegate
 
 public extension Conversation {
+    nonisolated func roomDidConnect(_: Room) {
+        Task { @MainActor in
+            self.transportState = .connected
+        }
+    }
+
+    nonisolated func roomIsReconnecting(_: Room) {
+        Task { @MainActor in
+            self.transportState = .reconnecting
+        }
+    }
+
+    nonisolated func roomDidReconnect(_: Room) {
+        Task { @MainActor in
+            self.transportState = .connected
+        }
+    }
+
+    nonisolated func room(_: Room, didStartReconnectWithMode _: ReconnectMode) {
+        Task { @MainActor in
+            self.transportState = .reconnecting
+        }
+    }
+
+    nonisolated func room(_: Room, didCompleteReconnectWithMode _: ReconnectMode) {
+        Task { @MainActor in
+            self.transportState = .connected
+        }
+    }
+
+    nonisolated func room(_: Room, didDisconnectWithError error: LiveKitError?) {
+        Task { @MainActor in
+            self.transportState = .failed(error?.localizedDescription ?? "LiveKit disconnected")
+        }
+    }
+
+    nonisolated func room(_: Room, didFailToConnectWithError error: LiveKitError?) {
+        Task { @MainActor in
+            self.transportState = .failed(error?.localizedDescription ?? "LiveKit failed to connect")
+        }
+    }
+
     nonisolated func room(
         _: Room, participant: Participant, didUpdateIsSpeaking isSpeaking: Bool
     ) {
@@ -1013,6 +1063,17 @@ public enum ConversationState: Equatable, Sendable {
         if case let .active(info) = self { return info.agentId }
         return nil
     }
+}
+
+/// Public LiveKit transport status for apps that need to recover from a
+/// network handoff without treating the conversation itself as ended.
+public enum ConversationTransportState: Equatable, Sendable {
+    case idle
+    case connecting
+    case connected
+    case reconnecting
+    case disconnected
+    case failed(String)
 }
 
 public struct CallInfo: Equatable, Sendable {
